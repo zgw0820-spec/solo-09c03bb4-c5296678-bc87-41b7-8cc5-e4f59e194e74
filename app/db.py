@@ -83,6 +83,12 @@ class Store:
                     next_seq INTEGER NOT NULL,
                     FOREIGN KEY (request_id) REFERENCES requests(request_id)
                 );
+                CREATE TABLE IF NOT EXISTS watchdog_reports (
+                    rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+                    request_id TEXT NOT NULL,
+                    report TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                );
                 """
             )
             self._conn.commit()
@@ -274,3 +280,34 @@ class Store:
                     return False
                 self._cond.wait(timeout=remaining)
             return True
+
+    # ------------------------------------------------------------------
+    # Watchdog crime-scene reports (separate table, own failure surface)
+    # ------------------------------------------------------------------
+    def save_watchdog_report(self, report: dict) -> None:
+        """Persist one triggered watchdog snapshot.
+
+        Goes through the same lock/connection as generation writes, so a
+        blocked or failing SQLite write surfaces here as an exception the
+        caller can retry; the in-memory snapshot is owned by the watchdog
+        and is never altered by a failure.
+        """
+        with self._cond:
+            self._conn.execute(
+                "INSERT INTO watchdog_reports "
+                "(request_id, report, created_at) VALUES (?, ?, ?)",
+                (str(report["request_id"]), json.dumps(report),
+                 float(report.get("triggered_at", time.time()))),
+            )
+            self._conn.commit()
+
+    def latest_watchdog_report(self) -> dict | None:
+        """Return the most recently persisted watchdog report, if any."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT report FROM watchdog_reports "
+                "ORDER BY rowid DESC LIMIT 1"
+            ).fetchone()
+        if row is None:
+            return None
+        return json.loads(row["report"])

@@ -29,6 +29,11 @@ class GenerateRequest(BaseModel):
     length: int = Field(ge=1, le=512)
 
 
+class WatchdogArmRequest(BaseModel):
+    request_id: str = Field(min_length=1, max_length=64)
+    deadline_ms: int = Field(ge=1, le=600_000)
+
+
 class GenerateResponse(BaseModel):
     request_id: str
     status: str
@@ -166,6 +171,48 @@ def create_app(
             "failed": snapshot["status"] == STATUS_FAILED,
         }
 
+    # ------------------------------------------------------------------
+    # Commit-stall watchdog
+    # ------------------------------------------------------------------
+    @application.post("/api/watchdog/arm")
+    def arm_watchdog(req: WatchdogArmRequest):
+        store: Store = application.state.store
+        rec = store.get_request(req.request_id)
+        if rec is None:
+            raise HTTPException(status_code=404,
+                                detail="request not found")
+        watchdog = application.state.scheduler.watchdog
+        state = watchdog.arm(req.request_id, req.deadline_ms)
+        # Arming against an already finished request: there is nothing left
+        # to stall, so report "not triggered" straight away.
+        if rec.status in (STATUS_DONE, STATUS_FAILED):
+            watchdog.mark_not_triggered()
+            state = watchdog.state()
+        return state
+
+    @application.get("/api/watchdog")
+    def get_watchdog():
+        # Pure in-memory read: must not take the SQLite lock, so the scene
+        # stays inspectable while a worker write is blocked.
+        return application.state.scheduler.watchdog.state()
+
+    @application.post("/api/watchdog/save")
+    def save_watchdog_report():
+        watchdog = application.state.scheduler.watchdog
+        state = watchdog.state()
+        if state["status"] != "triggered" or state["snapshot"] is None:
+            raise HTTPException(
+                status_code=409,
+                detail="no triggered snapshot to save",
+            )
+        try:
+            report = watchdog.save_snapshot()
+        except Exception as exc:  # SQLite failure: keep scene, allow retry
+            log.exception("watchdog report save failed")
+            raise HTTPException(status_code=500,
+                                detail=f"save failed: {exc}")
+        return {"saved": True, "report": report}
+
     @application.get("/", response_class=HTMLResponse)
     def index():
         return INDEX_HTML
@@ -228,6 +275,21 @@ INDEX_HTML = """<!doctype html>
            min="0" style="width:120px"></label>
     <button id="resumeBtn">续读已保存 token</button>
   </p>
+</fieldset>
+
+<fieldset>
+  <legend>提交停滞看门狗（续写迟迟不刷新时启用）</legend>
+  <p>
+    <label>正在生成的请求号
+           <input id="wdRid" style="width:140px" placeholder="R000001"></label>
+    <label>落盘时限（毫秒）
+           <input id="wdDeadline" type="number" value="500" min="1"
+           max="600000" style="width:120px"></label>
+    <button id="wdArmBtn">开启监控</button>
+    <button id="wdRefreshBtn">刷新现场</button>
+    <button id="wdSaveBtn">保存现场</button>
+  </p>
+  <div id="wdOut" class="out" style="min-height:3rem">未开启监控。</div>
 </fieldset>
 
 <div id="output" class="out"></div>
@@ -303,6 +365,93 @@ document.getElementById("resumeBtn").onclick = () => {
   setStatus("续读 " + rid);
   streamRequest(rid, lastSeq);
 };
+
+// ----------------------- 提交停滞看门狗 -----------------------
+const WD_STATUS_TEXT = {
+  disarmed: "未开启监控",
+  watching: "监控中",
+  triggered: "已触发（提交超时，现场已冻结）",
+  not_triggered: "未触发（续写正常完成且未超时）",
+};
+
+function renderWatchdog(data) {
+  const out = document.getElementById("wdOut");
+  const lines = [];
+  lines.push("状态：" + (WD_STATUS_TEXT[data.status] || data.status));
+  if (data.request_id) {
+    lines.push(`监控请求：${data.request_id}　落盘时限：${data.deadline_ms} ms`);
+  }
+  lines.push("当时已提交的最大序号：" + data.max_committed_seq);
+  if (data.flushing_request) {
+    lines.push("正在尝试保存生成进度的请求：" + data.flushing_request);
+  } else if (data.status === "triggered") {
+    lines.push("正在尝试保存生成进度的请求：无");
+  }
+  if (data.pending_tokens && data.pending_tokens.length) {
+    lines.push("未提交 token：" + data.pending_tokens.map(
+      p => `#${p.seq}(已等 ${p.waiting_ms} ms)`).join("，"));
+  }
+  const steps = (data.snapshot ? data.snapshot.recent_steps
+                                : data.recent_steps) || [];
+  if (steps.length) {
+    lines.push("最近 " + steps.length + " 个解码步（token 序号 / 实际批大小）：");
+    for (const s of steps) {
+      lines.push(`  seq=${s.seq}  batch_size=${s.batch_size}`);
+    }
+  }
+  if (data.snapshot) {
+    const snap = data.snapshot;
+    lines.push(`冻结时刻最久未提交：seq=${snap.oldest_uncommitted_seq}` +
+               `，已等 ${snap.oldest_wait_ms} ms`);
+  }
+  if (data.saved_report) {
+    lines.push("最近一份已保存现场：请求 " + data.saved_report.request_id +
+               "（触发于 " +
+               new Date(data.saved_report.triggered_at * 1000)
+                 .toLocaleString() + "）");
+  }
+  out.textContent = lines.join("\\n");
+}
+
+async function refreshWatchdog() {
+  const resp = await fetch("/api/watchdog");
+  if (!resp.ok) { setError("看门狗查询失败 HTTP " + resp.status); return; }
+  renderWatchdog(await resp.json());
+}
+
+document.getElementById("wdArmBtn").onclick = async () => {
+  const rid = document.getElementById("wdRid").value.trim();
+  const deadline_ms = Number(document.getElementById("wdDeadline").value);
+  if (!rid) { setError("请输入正在生成的请求号"); return; }
+  const resp = await fetch("/api/watchdog/arm", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({request_id: rid, deadline_ms}),
+  });
+  if (!resp.ok) {
+    setError("开启监控失败 HTTP " + resp.status + " " +
+             (await resp.text()));
+    return;
+  }
+  renderWatchdog(await resp.json());
+};
+
+document.getElementById("wdRefreshBtn").onclick = refreshWatchdog;
+
+document.getElementById("wdSaveBtn").onclick = async () => {
+  const resp = await fetch("/api/watchdog/save", {method: "POST"});
+  if (resp.status === 409) { setError("当前没有可保存的触发现场"); return; }
+  if (!resp.ok) {
+    setError("现场保存失败（上次报告仍可查，本次现场保留，可重试）HTTP " +
+             resp.status);
+    await refreshWatchdog();
+    return;
+  }
+  setError("");
+  await refreshWatchdog();
+};
+
+refreshWatchdog();
 </script>
 </body>
 </html>

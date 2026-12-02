@@ -38,6 +38,7 @@ from .model import (
     load_weights,
     step_batch,
 )
+from .watchdog import Watchdog
 
 log = logging.getLogger("scheduler")
 
@@ -68,12 +69,19 @@ class Scheduler:
         self._jobs: dict[str, _Job] = {}
         self._wake = threading.Event()
         self._stop = threading.Event()
+        # The watchdog keeps its state off SQLite so the stall scene stays
+        # readable even while a worker write is blocked.
+        self.watchdog = Watchdog(
+            save_report=store.save_watchdog_report
+        )
         self._thread = threading.Thread(
             target=self._run, name="generation-worker", daemon=True
         )
 
     def start(self) -> None:
         self._recover()
+        self.watchdog.load_saved_report(self.store.latest_watchdog_report())
+        self.watchdog.start()
         self._thread.start()
 
     def stop(self, timeout: float = 10.0) -> None:
@@ -84,6 +92,7 @@ class Scheduler:
         for job in self._jobs.values():
             if not job.done and job.pending:
                 self._flush(job, STATUS_RUNNING)
+        self.watchdog.stop()
 
     # ------------------------------------------------------------------
     def notify_new_request(self) -> None:
@@ -195,21 +204,29 @@ class Scheduler:
             prev=np.concatenate([s.prev for s in states], axis=0),
         )
         ids = step_batch(self.weights, batch_state, rngs)
+        batch_size = len(active)
         for i, job in enumerate(active):
             job.state.hidden = batch_state.hidden[i:i + 1].copy()
             job.state.prev = batch_state.prev[i:i + 1].copy()
             job.pending.append(int(ids[i]))
             job.since_flush += 1
             produced = job.next_seq + len(job.pending) - 1
+            # Sampling is complete: start (or refresh) the watchdog clock
+            # for this token before any SQLite commit is attempted.
+            self.watchdog.record_step(job.request_id, produced, batch_size)
             if job.since_flush >= FLUSH_EVERY or produced >= job.length:
                 # _flush marks the request done when the final token lands.
                 self._flush(job, STATUS_RUNNING)
             if job.done:
                 log.info("finished %s", job.request_id)
+                # A clean finish can never be a commit stall.
+                self.watchdog.on_job_end(job.request_id)
 
     def _flush(self, job: _Job, status: str) -> None:
         if not job.pending:
             self.store.mark_status(job.request_id, status)
+            if status == STATUS_FAILED:
+                self.watchdog.on_job_end(job.request_id)
             return
         first_seq = job.next_seq
         token_ids = list(job.pending)
@@ -217,18 +234,24 @@ class Scheduler:
         rng_blob = np.frombuffer(
             pickle.dumps(job.rng.bit_generator.state), dtype=np.uint8
         )
-        self.store.save_progress(
-            job.request_id,
-            token_ids=token_ids,
-            first_seq=first_seq,
-            rng_state=rng_blob,
-            hidden=job.state.hidden[0],
-            prev_id=int(job.state.prev[0]),
-            next_seq=next_seq,
-            status=STATUS_DONE if next_seq > job.length else status,
-        )
+        # Mark the in-flight save so a fired snapshot names this request;
+        # the guard is released whether the write succeeds or raises.
+        with self.watchdog.flush_in_progress(job.request_id):
+            self.store.save_progress(
+                job.request_id,
+                token_ids=token_ids,
+                first_seq=first_seq,
+                rng_state=rng_blob,
+                hidden=job.state.hidden[0],
+                prev_id=int(job.state.prev[0]),
+                next_seq=next_seq,
+                status=STATUS_DONE if next_seq > job.length else status,
+            )
         job.pending.clear()
         job.since_flush = 0
         job.next_seq = next_seq
+        self.watchdog.on_commit(job.request_id, next_seq - 1)
         if next_seq > job.length:
             job.done = True
+        if status == STATUS_FAILED:
+            self.watchdog.on_job_end(job.request_id)

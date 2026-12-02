@@ -1,0 +1,20 @@
+services:
+  web:
+    build: .
+    image: note-continuation:latest
+    container_name: note-continuation
+    ports:
+      - "8000:8000"
+    volumes:
+      # SQLite database and WAL files live here, so progress survives
+      # container restarts and re-creations.
+      - note-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/requests', timeout=5)"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  note-data:
